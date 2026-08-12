@@ -1,8 +1,9 @@
 import React, { useState, useMemo, useRef, useEffect, useCallback } from "react";
-import { DEFAULT_SYMBOL, fetchOhlcv, fetchSymbols } from "./api";
+import { DEFAULT_SYMBOL, fetchOhlcv, fetchSsSignals, fetchSymbols } from "./api";
 import SymbolSelector from "./SymbolSelector";
 import MlModelAnalysis from "./MlModelAnalysis";
 import { boundedViewport, panViewport, presetViewport, RANGE_PRESETS, zoomViewport } from "./chartViewport";
+import { formatPercent, positionSsEvents } from "./ssSignals";
 
 /*
   PSX Signal Viewer — phase-1 chart + trend-following signal generator (v1)
@@ -222,7 +223,12 @@ function ChartViewer() {
   const [dataError, setDataError] = useState(null);
   const [validationError, setValidationError] = useState(null);
   const [show, setShow] = useState({ smaFast: true, smaSlow: true, bb: false });
+  const [showLayers, setShowLayers] = useState({ strategy: true, ss: true });
   const [selected, setSelected] = useState(null);
+  const [selectedSs, setSelectedSs] = useState(null);
+  const [ssData, setSsData] = useState(null);
+  const [ssLoading, setSsLoading] = useState(false);
+  const [ssError, setSsError] = useState(null);
   const [hover, setHover] = useState(null);
   const [viewport, setViewport] = useState({ start: 0, end: 0, mode: "ALL" });
   const wrapRef = useRef(null);
@@ -230,16 +236,32 @@ function ChartViewer() {
   const suppressChartClickRef = useRef(false);
   const symbolsRequestRef = useRef(null);
   const dataRequestRef = useRef(null);
+  const ssRequestRef = useRef(null);
   const [w, setW] = useState(900);
 
   const loadSymbol = useCallback(symbol => {
     dataRequestRef.current?.abort();
+    ssRequestRef.current?.abort();
     const controller = new AbortController();
+    const ssController = new AbortController();
     dataRequestRef.current = controller;
+    ssRequestRef.current = ssController;
     setSelectedSymbol(symbol);
     setDataLoading(true);
     setDataError(null);
     setValidationError(null);
+    setSsData(null);
+    setSsError(null);
+    setSsLoading(true);
+
+    fetchSsSignals(symbol, { signal: ssController.signal })
+      .then(setSsData)
+      .catch(error => {
+        if (error.name !== "AbortError") setSsError(`SS history unavailable: ${error.message}`);
+      })
+      .finally(() => {
+        if (ssRequestRef.current === ssController) setSsLoading(false);
+      });
 
     fetchOhlcv(symbol, { signal: controller.signal })
       .then(payload => {
@@ -251,6 +273,7 @@ function ChartViewer() {
         setLoadedSymbol(symbol);
         setTypedSymbol(symbol);
         setSelected(null);
+        setSelectedSs(null);
         setHover(null);
         try {
           localStorage.setItem(SYMBOL_STORAGE_KEY, symbol);
@@ -312,6 +335,7 @@ function ChartViewer() {
     return () => {
       symbolsRequestRef.current?.abort();
       dataRequestRef.current?.abort();
+      ssRequestRef.current?.abort();
     };
   }, [loadSymbols]);
 
@@ -357,6 +381,16 @@ function ChartViewer() {
       .map(signal => ({ signal, visibleIndex: signal.i - currentViewport.start })),
     [signals, currentViewport]
   );
+  const visibleSsEvents = useMemo(
+    () => bars && ssData ? positionSsEvents(ssData.events, bars, currentViewport) : [],
+    [bars, ssData, currentViewport]
+  );
+  const selectedSsTrade = useMemo(() => {
+    if (!selectedSs || !ssData) return null;
+    return ssData.trades.find(trade => selectedSs.event_type === "BUY"
+      ? trade.entry_observed_date === selectedSs.observed_date
+      : trade.exit_observed_date === selectedSs.observed_date) || null;
+  }, [selectedSs, ssData]);
 
   const selector = (
     <SymbolSelector
@@ -424,6 +458,11 @@ function ChartViewer() {
       {dataLoading && (
         <div style={{ color: COL.text, fontSize: 11, marginBottom: 8 }}>
           Loading {selectedSymbol}…
+        </div>
+      )}
+      {(ssLoading || ssError) && (
+        <div style={{ color: ssError ? COL.smaFast : COL.text, fontSize: 11, marginBottom: 8 }}>
+          {ssError || `Loading ${selectedSymbol} SS history…`}
         </div>
       )}
     </>
@@ -534,6 +573,14 @@ function ChartViewer() {
           <span style={{ fontSize: 10, marginLeft: 4 }}>Wheel to zoom · drag to pan</span>
         </div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {[["strategy", "Strategy signals"], ["ss", "SS history"]].map(([key, label]) => (
+            <button key={key} type="button" onClick={() => setShowLayers(current => ({ ...current, [key]: !current[key] }))}
+              aria-pressed={showLayers[key]}
+              style={{ background: showLayers[key] ? "#294052" : "transparent", color: showLayers[key] ? COL.textHi : COL.text,
+                border: `1px solid ${showLayers[key] ? "#5d829e" : COL.axis}`, borderRadius: 6, padding: "3px 9px", fontSize: 12, cursor: "pointer" }}>
+              {label}
+            </button>
+          ))}
           {[["smaFast", `SMA${cfg.smaFast}`], ["smaSlow", `SMA${cfg.smaSlow}`], ["bb", "Bollinger"]].map(([k, lbl]) => (
             <button key={k} onClick={() => setShow(s => ({ ...s, [k]: !s[k] }))}
               style={{ background: show[k] ? "#233043" : "transparent", color: show[k] ? COL.textHi : COL.text,
@@ -551,6 +598,18 @@ function ChartViewer() {
         <Stat label="Win rate" value={trades.length ? `${Math.round(100*wins/trades.length)}%` : "—"} />
         <Stat label="Avg return / trade" value={`${(avgRet*100).toFixed(2)}%`} note="pre-cost, historical data" />
       </div>
+
+      {ssData && (
+        <div data-ss-summary style={{ display: "flex", gap: 18, margin: "-2px 0 12px", padding: "8px 10px", flexWrap: "wrap", fontSize: 12,
+          background: "#121c25", border: "1px solid #294052", borderRadius: 7 }}>
+          <Stat label="SS latest state" value={`${ssData.summary.latest_side || "—"} · ${ssData.summary.latest_observed_date || "—"}`} />
+          <Stat label="SS transitions" value={`${ssData.summary.buy_events} buy / ${ssData.summary.sell_events} sell`} />
+          <Stat label="SS completed" value={ssData.summary.completed_trades} />
+          <Stat label="SS win rate" value={formatPercent(ssData.summary.win_rate_pct)} />
+          <Stat label="SS avg gross return" value={formatPercent(ssData.summary.average_gross_return_pct)} note="gross authoritative · no slippage" />
+          <Stat label="SS unresolved" value={`${ssData.summary.open_trades} open / ${ssData.summary.pending_trades} pending`} />
+        </div>
+      )}
 
       <div ref={wrapRef} style={{ width: "100%", position: "relative" }}>
         <svg
@@ -660,7 +719,7 @@ function ChartViewer() {
           {show.smaSlow && line(visibleInd.smaSlow, yP, COL.smaSlow, 1.4)}
 
           {/* signal markers */}
-          {visibleSignals.map(({ signal: s, visibleIndex }, k) => {
+          {showLayers.strategy && visibleSignals.map(({ signal: s, visibleIndex }, k) => {
             const x = xC(visibleIndex);
             const isBuy = s.type === "buy";
             const y = isBuy ? yP(visibleBars[visibleIndex].low) + 16 : yP(visibleBars[visibleIndex].high) - 16;
@@ -675,6 +734,7 @@ function ChartViewer() {
               onClick={event => {
                 event.stopPropagation();
                 setSelected(s);
+                setSelectedSs(null);
               }}
             >
               <path d={isBuy
@@ -682,6 +742,30 @@ function ChartViewer() {
                 : `M${x},${y+7} L${x-6},${y-5} L${x+6},${y-5} Z`}
                 fill={col} stroke={sel ? "#fff" : "none"} strokeWidth={sel ? 1.5 : 0} />
             </g>;
+          })}
+
+          {/* SS transitions: date-rail diamonds are anchored only to observed/scrape date. */}
+          {showLayers.ss && visibleSsEvents.map(({ event: ssEvent, visibleIndex }, index) => {
+            const x = xC(visibleIndex);
+            const isBuy = ssEvent.event_type === "BUY";
+            const y = isBuy ? padT + priceH - 12 : padT + 12;
+            const color = isBuy ? "#65d9c8" : "#ef88a7";
+            const isSelected = selectedSs?.observed_date === ssEvent.observed_date
+              && selectedSs?.event_type === ssEvent.event_type;
+            return (
+              <g key={`ss-${ssEvent.observed_date}-${index}`} data-signal-marker data-signal-layer="ss"
+                data-marker-date={ssEvent.observed_date} style={{ cursor: "pointer" }}
+                onPointerDown={event => event.stopPropagation()}
+                onClick={event => {
+                  event.stopPropagation();
+                  setSelectedSs(ssEvent);
+                  setSelected(null);
+                }}>
+                <path d={`M${x},${y-7} L${x+7},${y} L${x},${y+7} L${x-7},${y} Z`}
+                  fill="#101a22" stroke={isSelected ? "#fff" : color} strokeWidth={isSelected ? 2 : 1.5} />
+                <text x={x} y={y + 3} textAnchor="middle" fill={color} fontSize={7} fontWeight={700}>SS</text>
+              </g>
+            );
           })}
 
           {/* crosshair */}
@@ -735,7 +819,42 @@ function ChartViewer() {
 
       {/* selected signal explanation */}
       <div data-signal-details style={{ marginTop: 12, background: COL.panel, border: `1px solid ${COL.axis}`, borderRadius: 8, padding: "12px 14px", minHeight: 62 }}>
-        {selected ? (
+        {selectedSs ? (
+          <>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
+              <span style={{ border: `1px solid ${selectedSs.event_type === "BUY" ? "#65d9c8" : "#ef88a7"}`,
+                color: selectedSs.event_type === "BUY" ? "#8cebdd" : "#f3a5bc", fontWeight: 650, fontSize: 11,
+                padding: "2px 8px", borderRadius: 5 }}>SS {selectedSs.event_type}</span>
+              <span style={{ color: COL.textHi, fontSize: 13 }}>observed {selectedSs.observed_date}</span>
+              <span style={{ fontSize: 12 }}>{selectedSs.previous_side} → {selectedSs.side}</span>
+              <span style={{ fontSize: 12, color: selectedSs.execution_status === "FILLED" ? COL.textHi : COL.smaFast }}>
+                {selectedSs.execution_status}
+              </span>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: "5px 14px", fontSize: 12, lineHeight: 1.5 }}>
+              <Detail label="SS signal date" value={selectedSs.signal_date} />
+              <Detail label="SS signal price" value={selectedSs.signal_price} />
+              <Detail label="Stop level" value={selectedSs.stop_level} />
+              <Detail label="Stop direction" value={selectedSs.stop_direction} />
+              <Detail label="Observed current price" value={selectedSs.current_price} />
+              <Detail label="Execution date" value={selectedSs.execution_date} />
+              <Detail label="Adjusted execution open" value={selectedSs.execution_price} />
+              <Detail label="Trade status" value={selectedSsTrade?.status} />
+              <Detail label="Holding sessions" value={selectedSsTrade?.holding_sessions} />
+              <Detail label="Gross return" value={formatPercent(selectedSsTrade?.gross_return_pct)} />
+              <Detail label="MFE" value={formatPercent(selectedSsTrade?.mfe_pct)} />
+              <Detail label="MAE" value={formatPercent(selectedSsTrade?.mae_pct)} />
+              <Detail label="Excursions" value={selectedSsTrade?.excursion_status} />
+              <Detail label="Net return" value={formatPercent(selectedSsTrade?.net_return_pct)} />
+              <Detail label="Slippage" value="Not included" />
+            </div>
+            {(selectedSs.pending_reason || selectedSsTrade?.pending_reason) && (
+              <div style={{ marginTop: 7, color: COL.smaFast, fontSize: 11.5 }}>
+                {selectedSs.pending_reason || selectedSsTrade.pending_reason}
+              </div>
+            )}
+          </>
+        ) : selected ? (
           <>
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
               <span style={{ background: selected.type === "buy" ? COL.buy : COL.sell, color: "#06121a",
@@ -753,7 +872,7 @@ function ChartViewer() {
             </div>
           </>
         ) : (
-          <span style={{ fontSize: 12.5 }}>Click any ▲ buy or ▼ sell marker to see exactly which conditions fired.</span>
+          <span style={{ fontSize: 12.5 }}>Click a strategy triangle or outlined SS diamond to inspect its independent details.</span>
         )}
       </div>
 
@@ -782,6 +901,10 @@ function Stat({ label, value, note }) {
       {note && <div style={{ color: "#556", fontSize: 10 }}>{note}</div>}
     </div>
   );
+}
+
+function Detail({ label, value }) {
+  return <div><span style={{ color: "#8794a6" }}>{label}: </span><span style={{ color: "#d6dde8" }}>{value ?? "—"}</span></div>;
 }
 
 function Slider({ label, v, min, max, step = 1, onChange }) {

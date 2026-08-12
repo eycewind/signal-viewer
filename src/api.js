@@ -29,6 +29,10 @@ export function fetchOhlcv(symbol, options) {
   return fetchJson(`/ohlcv/${encodeURIComponent(symbol)}`, options);
 }
 
+export function fetchSsSignals(symbol, options) {
+  return fetchJson(`/ss/signals/${encodeURIComponent(symbol)}`, options);
+}
+
 function queryPath(path, parameters = {}) {
   const query = new URLSearchParams();
   Object.entries(parameters).forEach(([key, value]) => {

@@ -35,6 +35,7 @@ The service opens SQLite in read-only mode. Its endpoints are:
 - `GET /health`
 - `GET /symbols`
 - `GET /ohlcv/{symbol}`
+- `GET /ss/signals/{symbol}`
 - `GET /ml/c7/summary`
 - `GET /ml/c7/fold-metrics`
 - `GET /ml/c7/runtime`
@@ -44,6 +45,14 @@ The C7 endpoints open only the accepted manifest, validation predictions, and
 feature-importance files beneath `PSX_ML_C7_ROOT`. They verify the manifest
 holdout guard, file hashes, schemas, row counts, and validation boundaries
 before returning bounded analysis responses.
+
+The SS endpoint derives genuine `Sell → Buy` and `Buy → Sell` transitions from
+ordered `ss_state` observations. Markers use `scrape_date`; hypothetical fills
+use only the adjusted open of the first available session after that date. A
+missing adjusted open is reported as `PENDING_DATA`, with no price fallback.
+Completed outcomes include gross return, holding sessions, and MFE/MAE. Net
+return reuses the accepted PKR 100,000 per-symbol convention and confirmed AHL
+commission/SST/CDC charges; slippage is explicitly excluded.
 
 ## Start the viewer
 

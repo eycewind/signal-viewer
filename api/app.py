@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.ml_c7 import router as ml_c7_router
+from api.ss_signals import evaluate_ss_history
 
 
 app = FastAPI(title="Signal Viewer Data API")
@@ -100,3 +101,38 @@ def ohlcv(symbol: str) -> list[dict[str, str | float]]:
         raise HTTPException(status_code=404, detail=f"No adjusted OHLCV data found for {normalized_symbol}")
 
     return [dict(row) for row in rows]
+
+
+@app.get("/ss/signals/{symbol}")
+def ss_signals(symbol: str) -> dict:
+    normalized_symbol = symbol.strip().upper()
+    if not normalized_symbol:
+        raise HTTPException(status_code=400, detail="Symbol is required")
+
+    try:
+        with closing(open_database()) as connection:
+            states = connection.execute(
+                """
+                SELECT scrape_date, symbol, side, signal_date, signal_price,
+                       stop_level, stop_direction, current_price, ss_return_raw
+                FROM ss_state
+                WHERE symbol = ?
+                ORDER BY scrape_date
+                """,
+                (normalized_symbol,),
+            ).fetchall()
+            bars = connection.execute(
+                """
+                SELECT trade_date AS date, open_adj, high_adj, low_adj, close_adj
+                FROM daily_ohlc
+                WHERE symbol = ?
+                ORDER BY trade_date
+                """,
+                (normalized_symbol,),
+            ).fetchall()
+    except sqlite3.Error as error:
+        raise HTTPException(status_code=500, detail="SS signal query failed") from error
+
+    if not states:
+        raise HTTPException(status_code=404, detail=f"No SS history found for {normalized_symbol}")
+    return evaluate_ss_history(normalized_symbol, states, bars)
